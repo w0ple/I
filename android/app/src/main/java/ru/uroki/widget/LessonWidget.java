@@ -11,7 +11,6 @@ import android.view.View;
 import android.widget.RemoteViews;
 
 import java.util.Calendar;
-import java.util.List;
 
 public class LessonWidget extends AppWidgetProvider {
 
@@ -27,6 +26,15 @@ public class LessonWidget extends AppWidgetProvider {
     @Override
     public void onUpdate(Context context, AppWidgetManager mgr, int[] ids) {
         render(context, mgr, ids);
+        if (Bilim.isStale(context)) {
+            // Тихо подтянуть свежие данные из BilimClass в фоне.
+            final PendingResult pr = goAsync();
+            final Context app = context.getApplicationContext();
+            new Thread(() -> {
+                try { Bilim.sync(app); } catch (Exception ignored) { }
+                try { updateAll(app); } finally { pr.finish(); }
+            }).start();
+        }
     }
 
     @Override
@@ -43,8 +51,7 @@ public class LessonWidget extends AppWidgetProvider {
     }
 
     private static void render(Context context, AppWidgetManager mgr, int[] ids) {
-        List<Data.Lesson> lessons = Data.lessons(context);
-        Data.Next n = Data.findNext(lessons, Calendar.getInstance());
+        Data.Next n = Data.findNextAuto(context, Calendar.getInstance());
 
         RemoteViews v = new RemoteViews(context.getPackageName(), R.layout.widget);
         if (n.next == null) {
@@ -54,7 +61,7 @@ public class LessonWidget extends AppWidgetProvider {
         } else {
             v.setTextViewText(R.id.when, "Следующий урок · " + Data.whenLabel(n));
             v.setTextViewText(R.id.subject, n.next.subject);
-            String hw = Data.homeworkFor(context, n.next.subject);
+            String hw = Data.homeworkOf(context, n.next);
             v.setTextViewText(R.id.hw, hw.isEmpty() ? "ДЗ не записано" : "ДЗ: " + hw);
         }
         if (n.current != null) {

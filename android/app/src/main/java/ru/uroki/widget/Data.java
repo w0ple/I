@@ -38,6 +38,7 @@ public final class Data {
         public final int start;    // минуты от полуночи
         public final int end;
         public final String subject;
+        public String homework; // из BilimClass (null — брать ручное ДЗ по предмету)
 
         Lesson(int day, int start, int end, String subject) {
             this.day = day; this.start = start; this.end = end; this.subject = subject;
@@ -216,6 +217,63 @@ public final class Data {
         c.set(Calendar.SECOND, 1);
         c.set(Calendar.MILLISECOND, 0);
         return c.getTimeInMillis();
+    }
+
+    /** Следующий урок: из BilimClass, если подключён и есть данные, иначе из ручного расписания. */
+    public static Next findNextAuto(Context c, Calendar now) {
+        if (Bilim.isConnected(c)) {
+            Next n = findNextDated(Bilim.cached(c), now);
+            if (n.next != null || n.current != null) return n;
+        }
+        return findNext(lessons(c), now);
+    }
+
+    /** ДЗ к уроку: из BilimClass, а если там пусто — то, что записано вручную. */
+    public static String homeworkOf(Context c, Lesson l) {
+        if (l.homework != null && !l.homework.isEmpty()) return l.homework;
+        return homeworkFor(c, l.subject);
+    }
+
+    static Next findNextDated(List<Bilim.Item> items, Calendar now) {
+        Next r = new Next();
+        String today = Bilim.ymd(now);
+        int min = minutesOf(now);
+        for (Bilim.Item it : items) {
+            int cmp = it.date.compareTo(today);
+            if (cmp == 0 && it.start <= min && min < it.end) r.current = toLesson(it);
+            if (r.next == null && (cmp > 0 || (cmp == 0 && it.start > min))) {
+                r.next = toLesson(it);
+                r.nextOffsetDays = daysBetween(now, it.date);
+            }
+        }
+        Calendar midnight = (Calendar) now.clone();
+        midnight.add(Calendar.DAY_OF_MONTH, 1);
+        midnight.set(Calendar.HOUR_OF_DAY, 0);
+        midnight.set(Calendar.MINUTE, 0);
+        midnight.set(Calendar.SECOND, 5);
+        long t = midnight.getTimeInMillis();
+        if (r.next != null && r.nextOffsetDays == 0) t = Math.min(t, at(now, r.next.start));
+        if (r.current != null) t = Math.min(t, at(now, r.current.end));
+        r.nextChangeAt = t;
+        return r;
+    }
+
+    private static Lesson toLesson(Bilim.Item it) {
+        Calendar c = Calendar.getInstance();
+        c.set(Integer.parseInt(it.date.substring(0, 4)), Integer.parseInt(it.date.substring(5, 7)) - 1,
+                Integer.parseInt(it.date.substring(8, 10)));
+        Lesson l = new Lesson(dayOf(c), it.start, it.end, it.subject);
+        l.homework = it.homework;
+        return l;
+    }
+
+    private static int daysBetween(Calendar now, String ymd) {
+        Calendar a = (Calendar) now.clone();
+        a.set(Calendar.HOUR_OF_DAY, 12); a.set(Calendar.MINUTE, 0);
+        Calendar b = (Calendar) a.clone();
+        b.set(Integer.parseInt(ymd.substring(0, 4)), Integer.parseInt(ymd.substring(5, 7)) - 1,
+                Integer.parseInt(ymd.substring(8, 10)));
+        return (int) Math.round((b.getTimeInMillis() - a.getTimeInMillis()) / 86400000.0);
     }
 
     public static String time(int minutes) {

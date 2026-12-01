@@ -1,6 +1,10 @@
 package ru.uroki.widget;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.text.format.DateFormat;
 import android.appwidget.AppWidgetManager;
 import android.content.ComponentName;
 import android.graphics.Typeface;
@@ -30,6 +34,7 @@ public class MainActivity extends Activity {
     private LinearLayout hwBox;
     private EditText scheduleEdit;
     private final Map<String, EditText> hwFields = new LinkedHashMap<>();
+    private LinearLayout bilimBox;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -54,9 +59,15 @@ public class MainActivity extends Activity {
         nextCard.setBackground(bg);
         root.addView(nextCard);
 
+        header("BilimClass");
+        bilimBox = new LinearLayout(this);
+        bilimBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(bilimBox);
+        buildBilim();
+
         header("Домашние задания");
-        hint("Предметы отсортированы по тому, какой будет раньше. ДЗ привязано к предмету — "
-                + "сделал, сотри текст.");
+        hint("Если подключён BilimClass, ДЗ берётся оттуда. Здесь можно записать своё — "
+                + "оно покажется, когда в BilimClass пусто. Сделал — сотри текст.");
         hwBox = new LinearLayout(this);
         hwBox.setOrientation(LinearLayout.VERTICAL);
         root.addView(hwBox);
@@ -64,8 +75,8 @@ public class MainActivity extends Activity {
         saveHw.setOnClickListener(v -> { saveHomework(); toast("ДЗ сохранено"); });
 
         header("Расписание");
-        hint("Сначала день (Пн, Вт, Ср, Чт, Пт, Сб), под ним уроки: «08:30-09:15 Математика». "
-                + "Если не указать конец, урок считается 45 минут.");
+        hint("Нужно, только если BilimClass не подключён. Сначала день (Пн, Вт, Ср, Чт, Пт, Сб), "
+                + "под ним уроки: «08:30-09:15 Математика». Без конца урок считается 45 минут.");
         scheduleEdit = new EditText(this);
         scheduleEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
@@ -99,6 +110,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refreshNext();
+        if (Bilim.isStale(this)) syncNow(false);
     }
 
     @Override
@@ -110,7 +122,7 @@ public class MainActivity extends Activity {
     // ---------- логика ----------
 
     private void refreshNext() {
-        Data.Next n = Data.findNext(Data.lessons(this), Calendar.getInstance());
+        Data.Next n = Data.findNextAuto(this, Calendar.getInstance());
         StringBuilder sb = new StringBuilder();
         if (n.current != null) {
             sb.append("Сейчас: ").append(n.current.subject)
@@ -119,12 +131,109 @@ public class MainActivity extends Activity {
         if (n.next == null) {
             sb.append("Заполни расписание ниже 👇");
         } else {
-            String hw = Data.homeworkFor(this, n.next.subject);
+            String hw = Data.homeworkOf(this, n.next);
             sb.append("Следующий урок · ").append(Data.whenLabel(n)).append("\n")
               .append(n.next.subject).append("\n")
               .append(hw.isEmpty() ? "ДЗ не записано" : "ДЗ: " + hw);
         }
         nextCard.setText(sb.toString());
+    }
+
+    // ---------- BilimClass ----------
+
+    private void buildBilim() {
+        bilimBox.removeAllViews();
+        if (!Bilim.isConnected(this)) {
+            hint(bilimBox, "Войди своим логином и паролем от BilimClass — расписание и ДЗ "
+                    + "будут подтягиваться сами. Данные хранятся только на этом телефоне.");
+            EditText login = new EditText(this);
+            login.setHint("Логин BilimClass");
+            login.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+            bilimBox.addView(login);
+            EditText pass = new EditText(this);
+            pass.setHint("Пароль");
+            pass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            bilimBox.addView(pass);
+            Button go = button(bilimBox, "Войти");
+            go.setOnClickListener(v -> {
+                String l = login.getText().toString(), pw = pass.getText().toString();
+                if (l.trim().isEmpty() || pw.isEmpty()) { toast("Введи логин и пароль"); return; }
+                go.setEnabled(false);
+                go.setText("Вхожу…");
+                new Thread(() -> {
+                    String err = null;
+                    try {
+                        Bilim.login(this, l, pw);
+                        try { Bilim.sync(this); } catch (Exception e) { err = "Вошёл, но не загрузил дневник: " + e.getMessage(); }
+                    } catch (Exception e) {
+                        err = e.getMessage();
+                        Bilim.logout(this);
+                    }
+                    final String fe = err;
+                    runOnUiThread(() -> {
+                        if (fe != null) toast(fe); else toast("BilimClass подключён");
+                        afterSync();
+                    });
+                }).start();
+            });
+            return;
+        }
+
+        StringBuilder st = new StringBuilder("Подключено: ").append(Bilim.loginName(this));
+        long t = Bilim.lastSync(this);
+        if (t > 0) st.append("\nОбновлено: ").append(DateFormat.format("dd.MM HH:mm", t))
+                .append(" · уроков: ").append(Bilim.cached(this).size());
+        String err = Bilim.lastError(this);
+        if (!err.isEmpty()) st.append("\n⚠ ").append(err);
+        hint(bilimBox, st.toString());
+
+        Button sync = button(bilimBox, "Обновить сейчас");
+        sync.setOnClickListener(v -> { sync.setEnabled(false); sync.setText("Обновляю…"); syncNow(true); });
+        Button raw = button(bilimBox, "Ответ сервера (если что-то не так)");
+        raw.setOnClickListener(v -> showRaw());
+        Button out = button(bilimBox, "Выйти из BilimClass");
+        out.setOnClickListener(v -> { Bilim.logout(this); afterSync(); });
+    }
+
+    private void syncNow(boolean loud) {
+        new Thread(() -> {
+            String err = null;
+            try { Bilim.sync(this); } catch (Exception e) { err = e.getMessage(); }
+            final String fe = err;
+            runOnUiThread(() -> {
+                if (loud) toast(fe == null ? "Обновлено" : "Ошибка: " + fe);
+                afterSync();
+            });
+        }).start();
+    }
+
+    private void afterSync() {
+        buildBilim();
+        LessonWidget.updateAll(this);
+        refreshNext();
+    }
+
+    private void showRaw() {
+        String raw = Bilim.lastRaw(this);
+        if (raw.isEmpty()) raw = "(пусто — сначала нажми «Обновить сейчас»)";
+        final String text = raw;
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextIsSelectable(true);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        tv.setPadding(dp(16), dp(8), dp(16), dp(8));
+        ScrollView sv = new ScrollView(this);
+        sv.addView(tv);
+        new AlertDialog.Builder(this)
+                .setTitle("Ответ BilimClass (текущая неделя)")
+                .setView(sv)
+                .setPositiveButton("Скопировать", (d, w) -> {
+                    ClipboardManager cm = getSystemService(ClipboardManager.class);
+                    if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("bilimclass", text));
+                    toast("Скопировано");
+                })
+                .setNegativeButton("Закрыть", null)
+                .show();
     }
 
     private void buildHomework() {
@@ -205,13 +314,15 @@ public class MainActivity extends Activity {
         parent.addView(h);
     }
 
-    private Button button(String t) {
+    private Button button(String t) { return button(root, t); }
+
+    private Button button(LinearLayout parent, String t) {
         Button b = new Button(this);
         b.setText(t);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(8);
-        root.addView(b, lp);
+        parent.addView(b, lp);
         return b;
     }
 
