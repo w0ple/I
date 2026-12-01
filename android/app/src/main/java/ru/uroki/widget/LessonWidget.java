@@ -55,21 +55,23 @@ public class LessonWidget extends AppWidgetProvider {
 
         RemoteViews v = new RemoteViews(context.getPackageName(), R.layout.widget);
         if (n.next == null) {
-            v.setTextViewText(R.id.when, "Расписание пустое");
-            v.setTextViewText(R.id.subject, "Нажми, чтобы заполнить");
-            v.setTextViewText(R.id.hw, "");
+            v.setTextViewText(R.id.label, "УРОКИ");
+            v.setTextViewText(R.id.when, "");
+            v.setTextViewText(R.id.subject, "Нет расписания");
+            v.setTextViewText(R.id.hw, "Нажми, чтобы подключить BilimClass или заполнить расписание");
         } else {
-            v.setTextViewText(R.id.when, "Следующий урок · " + Data.whenLabel(n));
+            v.setTextViewText(R.id.label, "СЛЕДУЮЩИЙ УРОК");
+            v.setTextViewText(R.id.when, Data.dayWord(n) + " · " + Data.time(n.next.start));
             v.setTextViewText(R.id.subject, n.next.subject);
             String hw = Data.homeworkOf(context, n.next);
-            v.setTextViewText(R.id.hw, hw.isEmpty() ? "ДЗ не записано" : "ДЗ: " + hw);
+            v.setTextViewText(R.id.hw, hw.isEmpty() ? "Не задано 🎉" : hw);
         }
         if (n.current != null) {
-            v.setViewVisibility(R.id.now, View.VISIBLE);
+            v.setViewVisibility(R.id.nowRow, View.VISIBLE);
             v.setTextViewText(R.id.now,
-                    "Сейчас: " + n.current.subject + " до " + Data.time(n.current.end));
+                    "Сейчас " + n.current.subject + " · до " + Data.time(n.current.end));
         } else {
-            v.setViewVisibility(R.id.now, View.GONE);
+            v.setViewVisibility(R.id.nowRow, View.GONE);
         }
 
         Intent open = new Intent(context, MainActivity.class);

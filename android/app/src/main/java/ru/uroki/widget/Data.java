@@ -276,6 +276,56 @@ public final class Data {
         return (int) Math.round((b.getTimeInMillis() - a.getTimeInMillis()) / 86400000.0);
     }
 
+    private static final String[] MONTH_GEN = {"января", "февраля", "марта", "апреля", "мая", "июня",
+            "июля", "августа", "сентября", "октября", "ноября", "декабря"};
+    private static final String[] DAY_FULL = {"", "понедельник", "вторник", "среда", "четверг",
+            "пятница", "суббота", "воскресенье"};
+
+    /** «понедельник, 1 декабря» */
+    public static String dateLabel(Calendar c) {
+        return DAY_FULL[dayOf(c)] + ", " + c.get(Calendar.DAY_OF_MONTH) + " " + MONTH_GEN[c.get(Calendar.MONTH)];
+    }
+
+    /** «Сегодня» / «Завтра» / «В среду» для следующего урока. */
+    public static String dayWord(Next n) {
+        if (n.next == null) return "";
+        if (n.nextOffsetDays == 0) return "Сегодня";
+        if (n.nextOffsetDays == 1) return "Завтра";
+        String d = DAY_ACC[n.next.day];
+        return Character.toUpperCase(d.charAt(0)) + d.substring(1);
+    }
+
+    /** Уроки ближайшего учебного дня (сегодня, если уроки ещё идут). */
+    public static final class DayPlan {
+        public String title = "";
+        public String subtitle = "";
+        public final List<Lesson> lessons = new ArrayList<>();
+    }
+
+    public static DayPlan dayPlan(Context c, Calendar now) {
+        DayPlan plan = new DayPlan();
+        List<Bilim.Item> items = Bilim.isConnected(c) ? Bilim.cached(c) : new ArrayList<>();
+        Next nb = findNextDated(items, now);
+        boolean bilim = nb.next != null || nb.current != null;
+        Next n = bilim ? nb : findNext(lessons(c), now);
+        int offset = n.current != null ? 0 : (n.next != null ? n.nextOffsetDays : -1);
+        if (offset < 0) return plan;
+
+        Calendar target = (Calendar) now.clone();
+        target.add(Calendar.DAY_OF_MONTH, offset);
+        if (bilim) {
+            String d = Bilim.ymd(target);
+            for (Bilim.Item it : items) if (it.date.equals(d)) plan.lessons.add(toLesson(it));
+        } else {
+            for (Lesson l : lessons(c)) if (l.day == dayOf(target)) plan.lessons.add(l);
+        }
+        plan.title = offset == 0 ? "Сегодня" : offset == 1 ? "Завтра"
+                : Character.toUpperCase(DAY_FULL[dayOf(target)].charAt(0)) + DAY_FULL[dayOf(target)].substring(1);
+        plan.subtitle = offset <= 1 ? dateLabel(target)
+                : target.get(Calendar.DAY_OF_MONTH) + " " + MONTH_GEN[target.get(Calendar.MONTH)];
+        return plan;
+    }
+
     public static String time(int minutes) {
         return String.format(Locale.ROOT, "%d:%02d", minutes / 60, minutes % 60);
     }
