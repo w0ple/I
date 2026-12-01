@@ -262,25 +262,15 @@ public final class Bilim {
             for (int w = 0; w < 2; w++) {
                 Calendar m = (Calendar) monday.clone();
                 m.add(Calendar.DAY_OF_MONTH, 7 * w);
-                String body = fetchWeek(c, m);
-                if (w == 0) raw.append(cut(body, 20000));
-                all.addAll(parseWeek(new JSONObject(body), m));
+                try {
+                    String body = fetchWeek(c, m);
+                    if (w == 0) raw.append(cut(body, 20000));
+                    all.addAll(parseWeek(new JSONObject(body), m));
+                } catch (Exception e) {
+                    if (w == 0) throw e; // следующая неделя — не обязательно
+                }
             }
-            Collections.sort(all, (a, b) -> a.date.equals(b.date) ? a.start - b.start : a.date.compareTo(b.date));
-
-            JSONArray arr = new JSONArray();
-            for (Item it : all) {
-                JSONObject o = new JSONObject();
-                o.put("d", it.date); o.put("s", it.start); o.put("e", it.end);
-                o.put("n", it.subject); o.put("h", it.homework);
-                arr.put(o);
-            }
-            p(c).edit()
-                    .putString("items", arr.toString())
-                    .putString("raw", raw.toString())
-                    .putLong("synced", System.currentTimeMillis())
-                    .putString("error", all.isEmpty() ? "Уроков в ответе не нашёл" : "")
-                    .apply();
+            saveItems(c, all, raw.toString());
         } catch (Exception e) {
             p(c).edit().putString("error", String.valueOf(e.getMessage())).apply();
             throw e;
@@ -291,21 +281,140 @@ public final class Bilim {
         for (int attempt = 0; attempt < 2; attempt++) {
             SharedPreferences sp = p(c);
             String school = sp.getString("school", "");
-            String url = API + "/api/v4/os/clientoffice/diary"
-                    + "?schoolId=" + enc(school)
-                    + "&eduYear=" + enc(sp.getString("year", ""))
-                    + "&date=" + enc(String.format(Locale.ROOT, "%02d.%02d.%04d",
-                        monday.get(Calendar.DAY_OF_MONTH), monday.get(Calendar.MONTH) + 1,
-                        monday.get(Calendar.YEAR)));
-            String group = sp.getString("group", "");
-            if (!group.isEmpty()) url += "&groupId=" + enc(group);
+            String url = sp.getString("diaryUrl", "");
+            if (url.isEmpty()) {
+                url = API + "/api/v4/os/clientoffice/diary"
+                        + "?schoolId=" + enc(school)
+                        + "&eduYear=" + enc(sp.getString("year", ""))
+                        + "&date=" + enc(dmy(monday));
+                String group = sp.getString("group", "");
+                if (!group.isEmpty()) url += "&groupId=" + enc(group);
+            } else {
+                url = withDate(url, monday);
+            }
 
-            Resp r = http("GET", url, null, sp.getString("token", ""), school);
+            Resp r = http(c, "GET", url, null, sp.getString("token", ""), school);
             if (r.code == 401 && attempt == 0) { refresh(c); continue; }
-            if (r.code >= 300) throw new Exception("Дневник: ошибка " + r.code + ": " + cut(r.body, 600));
+            if (r.code >= 300) {
+                throw new Exception("Сервер ответил " + r.code + " на запрос дневника.\n\n"
+                        + cut(r.body, 1500) + "\n\nЗапрос: " + url.replaceAll("\\?.*", "")
+                        + (sp.getString("diaryUrl", "").isEmpty()
+                            ? "\n\nНажми «Открыть дневник на сайте» — приложение запомнит, как сайт получает расписание."
+                            : ""));
+            }
             return r.body;
         }
         throw new Exception("Сессия истекла — войди в BilimClass заново");
+    }
+
+    private static String dmy(Calendar c) {
+        return String.format(Locale.ROOT, "%02d.%02d.%04d",
+                c.get(Calendar.DAY_OF_MONTH), c.get(Calendar.MONTH) + 1, c.get(Calendar.YEAR));
+    }
+
+    private static final Pattern DATE_PARAM = Pattern.compile("([?&]date=)([^&]*)");
+
+    /** Подставляет понедельник нужной недели в параметр date=, сохраняя формат даты сайта. */
+    static String withDate(String url, Calendar monday) throws Exception {
+        Matcher m = DATE_PARAM.matcher(url);
+        if (!m.find()) return url + (url.contains("?") ? "&" : "?") + "date=" + enc(dmy(monday));
+        String old = java.net.URLDecoder.decode(m.group(2), "UTF-8");
+        String v = DATE_YMD.matcher(old).find() ? ymd(monday) : dmy(monday);
+        return url.substring(0, m.start(2)) + enc(v) + url.substring(m.end(2));
+    }
+
+    private static Calendar mondayFromUrl(String url) {
+        Calendar c = Calendar.getInstance();
+        try {
+            Matcher m = DATE_PARAM.matcher(url);
+            if (m.find()) {
+                String d = normDate(java.net.URLDecoder.decode(m.group(2), "UTF-8"));
+                if (d != null) c.set(Integer.parseInt(d.substring(0, 4)), Integer.parseInt(d.substring(5, 7)) - 1,
+                        Integer.parseInt(d.substring(8, 10)));
+            }
+        } catch (Exception ignored) { }
+        c.add(Calendar.DAY_OF_MONTH, 1 - Data.dayOf(c));
+        return c;
+    }
+
+    // ---------- перехват запросов сайта ----------
+
+    /**
+     * Вызывается из WebView, когда сам сайт BilimClass сделал запрос к своему API.
+     * Запоминаем заголовки (токен и всё, что сайт требует) и, если это дневник, — сами уроки.
+     * Возвращает true, если удалось получить расписание.
+     */
+    public static boolean onCaptured(Context c, String url, String headersJson, int status, String body) {
+        SharedPreferences sp = p(c);
+        String log = sp.getString("log", "");
+        String line = status + " " + url.replaceAll("\\?.*", "");
+        log = (line + "\n" + log);
+        if (log.length() > 3000) log = log.substring(0, 3000);
+        SharedPreferences.Editor ed = sp.edit().putString("log", log);
+
+        if (status >= 200 && status < 300) {
+            try {
+                JSONObject h = new JSONObject(headersJson);
+                JSONObject keep = new JSONObject();
+                String token = "";
+                Iterator<String> it = h.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    String lk = k.toLowerCase(Locale.ROOT);
+                    String v = h.optString(k);
+                    if (lk.equals("authorization")) { token = v.replaceFirst("(?i)^bearer\\s+", ""); continue; }
+                    if (lk.equals("content-type") || lk.equals("content-length")) continue;
+                    keep.put(k, v);
+                }
+                if (keep.length() > 0) ed.putString("hdrs", keep.toString());
+                if (looksLikeToken(token)) ed.putString("token", token);
+                String school = "";
+                for (String k : new String[]{"x-school-id", "X-School-Id", "X-SCHOOL-ID"})
+                    if (school.isEmpty()) school = keep.optString(k, "");
+                if (!school.isEmpty()) ed.putString("school", school);
+            } catch (Exception ignored) { }
+        }
+        ed.apply();
+
+        if (status < 200 || status >= 300 || body == null || !body.trim().startsWith("{")) return false;
+        try {
+            Calendar monday = mondayFromUrl(url);
+            List<Item> items = parseWeek(new JSONObject(body), monday);
+            if (items.isEmpty()) return false;
+            if (sp.getString("token", "").isEmpty()) return false;
+            String from = ymd(monday);
+            Calendar sun = (Calendar) monday.clone();
+            sun.add(Calendar.DAY_OF_MONTH, 6);
+            String to = ymd(sun);
+            List<Item> merged = new ArrayList<>();
+            for (Item it : cached(c)) if (it.date.compareTo(from) < 0 || it.date.compareTo(to) > 0) merged.add(it);
+            merged.addAll(items);
+            saveItems(c, merged, cut(body, 20000));
+            sp.edit().putString("diaryUrl", url).apply();
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static String requestLog(Context c) { return p(c).getString("log", ""); }
+    public static boolean hasDiaryUrl(Context c) { return !p(c).getString("diaryUrl", "").isEmpty(); }
+
+    private static void saveItems(Context c, List<Item> all, String raw) throws Exception {
+        Collections.sort(all, (a, b) -> a.date.equals(b.date) ? a.start - b.start : a.date.compareTo(b.date));
+        JSONArray arr = new JSONArray();
+        for (Item it : all) {
+            JSONObject o = new JSONObject();
+            o.put("d", it.date); o.put("s", it.start); o.put("e", it.end);
+            o.put("n", it.subject); o.put("h", it.homework);
+            arr.put(o);
+        }
+        p(c).edit()
+                .putString("items", arr.toString())
+                .putString("raw", raw)
+                .putLong("synced", System.currentTimeMillis())
+                .putString("error", all.isEmpty() ? "Уроков в ответе не нашёл" : "")
+                .apply();
     }
 
     // ---------- разбор ----------
@@ -491,6 +600,10 @@ public final class Bilim {
     private static final String MATHRIX = UUID.randomUUID().toString();
 
     private static Resp http(String method, String url, String json, String token, String school) throws Exception {
+        return http(null, method, url, json, token, school);
+    }
+
+    private static Resp http(Context c, String method, String url, String json, String token, String school) throws Exception {
         HttpURLConnection con = (HttpURLConnection) new URL(url).openConnection();
         con.setRequestMethod(method);
         con.setConnectTimeout(15000);
@@ -502,6 +615,17 @@ public final class Bilim {
         con.setRequestProperty("Referer", "https://www.bilimclass.kz/");
         con.setRequestProperty("User-Agent",
                 "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36");
+        if (c != null) {
+            // те же заголовки, что отправляет сам сайт BilimClass
+            try {
+                JSONObject h = new JSONObject(p(c).getString("hdrs", "{}"));
+                Iterator<String> it = h.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    con.setRequestProperty(k, h.optString(k));
+                }
+            } catch (Exception ignored) { }
+        }
         if (token != null && !token.isEmpty()) con.setRequestProperty("Authorization", "Bearer " + token);
         if (school != null && !school.isEmpty()) con.setRequestProperty("x-school-id", school);
         if (json != null) {

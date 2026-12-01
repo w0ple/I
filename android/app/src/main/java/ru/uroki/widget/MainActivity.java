@@ -145,9 +145,9 @@ public class MainActivity extends Activity {
     private void buildBilim() {
         bilimBox.removeAllViews();
         if (!Bilim.isConnected(this)) {
-            hint(bilimBox, "Нажми кнопку и войди в BilimClass как обычно (логин и пароль вводишь "
-                    + "на их странице, приложение пароль не видит). После входа окно закроется само, "
-                    + "а расписание и ДЗ будут подтягиваться автоматически.");
+            hint(bilimBox, "Нажми кнопку, войди в BilimClass как обычно (пароль вводишь на их "
+                    + "странице, приложение его не видит) и открой «Дневник». Приложение запомнит, "
+                    + "как сайт получает расписание, и дальше будет обновлять его само.");
             Button go = button(bilimBox, "Войти через BilimClass");
             go.setOnClickListener(v -> startActivityForResult(new Intent(this, LoginActivity.class), 1));
             return;
@@ -161,6 +161,9 @@ public class MainActivity extends Activity {
         if (!err.isEmpty()) st.append("\n⚠ ").append(err);
         hint(bilimBox, st.toString());
 
+        Button site = button(bilimBox, Bilim.hasDiaryUrl(this)
+                ? "Открыть дневник на сайте" : "Открыть дневник на сайте (нужно один раз)");
+        site.setOnClickListener(v -> startActivityForResult(new Intent(this, LoginActivity.class), 1));
         Button sync = button(bilimBox, "Обновить сейчас");
         sync.setOnClickListener(v -> { sync.setEnabled(false); sync.setText("Обновляю…"); syncNow(true); });
         Button raw = button(bilimBox, "Ответ сервера (если что-то не так)");
@@ -172,9 +175,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == 1 && resultCode == RESULT_OK) {
-            buildBilim();
-            syncNow(true);
+        if (requestCode == 1) {
+            afterSync();
+            if (resultCode == RESULT_OK) syncNow(false); // догрузить следующую неделю
         }
     }
 
@@ -201,7 +204,8 @@ public class MainActivity extends Activity {
     }
 
     private void showRaw() {
-        String raw = Bilim.lastRaw(this) + "\n\n--- данные сайта (токены скрыты) ---\n" + Bilim.storageDump(this);
+        String raw = Bilim.lastRaw(this) + "\n\n--- запросы сайта ---\n" + Bilim.requestLog(this)
+                + "\n\n--- данные сайта (токены скрыты) ---\n" + Bilim.storageDump(this);
         if (raw.isEmpty()) raw = "(пусто — сначала нажми «Обновить сейчас»)";
         final String text = raw;
         TextView tv = new TextView(this);
