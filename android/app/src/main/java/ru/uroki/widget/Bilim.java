@@ -54,7 +54,7 @@ public final class Bilim {
     }
 
     public static boolean isConnected(Context c) {
-        return !p(c).getString("login", "").isEmpty();
+        return !p(c).getString("token", "").isEmpty();
     }
 
     public static String loginName(Context c) { return p(c).getString("login", ""); }
@@ -72,56 +72,179 @@ public final class Bilim {
 
     // ---------- вход ----------
 
-    /** Вход по логину и паролю BilimClass. Бросает исключение с понятным текстом. */
-    public static void login(Context c, String login, String password) throws Exception {
-        JSONObject body = new JSONObject();
-        body.put("login", login.trim());
-        body.put("password", password);
-        Resp r = http("POST", API + "/api/v2/os/login", body.toString(), null, null);
-        if (r.code == 401 || r.code == 403 || r.code == 422) {
-            throw new Exception("Неверный логин или пароль (" + r.code + ")");
-        }
-        if (r.code >= 300) throw new Exception("BilimClass ответил ошибкой " + r.code + ": " + cut(r.body, 200));
-
-        JSONObject o = new JSONObject(r.body);
-        if (!o.has("access_token") && o.optJSONObject("data") != null) o = o.getJSONObject("data");
-        String token = o.optString("access_token", "");
-        if (token.isEmpty()) throw new Exception("Не нашёл токен в ответе: " + cut(r.body, 200));
-
-        JSONObject ui = o.optJSONObject("user_info");
-        if (ui == null) ui = new JSONObject();
-        String school = firstNonEmpty(ui.optString("school_id", ""), ui.optString("schoolId", ""),
-                ui.optJSONObject("school") != null ? ui.getJSONObject("school").optString("id", "") : "");
-        String group = ui.optJSONObject("group") != null ? ui.getJSONObject("group").optString("id", "") : "";
-        if (group.isEmpty()) group = ui.optString("group_id", ui.optString("groupId", ""));
-
-        String year = "";
-        JSONObject sch = ui.optJSONObject("school");
-        JSONArray years = sch != null ? sch.optJSONArray("eduYears") : null;
-        if (years != null) {
-            for (int i = 0; i < years.length(); i++) {
-                JSONObject y = years.optJSONObject(i);
-                if (y != null && y.optBoolean("isCurrent", false)) year = y.optString("eduYear", "");
+    /**
+     * Вход через настоящую страницу BilimClass (WebView). Сюда приходят содержимое
+     * localStorage сайта (JSON-объект ключ → строка) и cookies. Пароль приложение не видит.
+     * Возвращает текст ошибки или null, если токен найден.
+     */
+    public static String saveFromWeb(Context c, String storageJson, String cookies) {
+        try {
+            JSONObject st = new JSONObject(storageJson);
+            String token = "";
+            Object direct = st.opt("token");
+            if (direct instanceof String) token = unquote((String) direct);
+            if (!looksLikeToken(token)) {
+                token = "";
+                Iterator<String> it = st.keys();
+                while (it.hasNext() && token.isEmpty()) {
+                    String k = it.next();
+                    String v = unquote(st.optString(k, ""));
+                    if (k.toLowerCase(Locale.ROOT).contains("token") && !k.toLowerCase(Locale.ROOT).contains("refresh")
+                            && looksLikeToken(v)) token = v;
+                }
             }
-        }
-        if (year.isEmpty()) {
-            Calendar now = Calendar.getInstance();
-            int y = now.get(Calendar.YEAR);
-            year = String.valueOf(now.get(Calendar.MONTH) >= Calendar.AUGUST ? y : y - 1);
-        }
+            if (token.isEmpty()) {
+                // токен может лежать внутри JSON-состояния сайта
+                Found f = new Found();
+                Iterator<String> it = st.keys();
+                while (it.hasNext()) walk(parseLoose(st.optString(it.next(), "")), f, 0);
+                token = f.token;
+            }
+            if (token.startsWith("Bearer ")) token = token.substring(7);
+            if (token.isEmpty()) return "нет токена";
 
-        p(c).edit()
-                .putString("login", login.trim())
-                .putString("pass", password)
-                .putString("token", token)
-                .putString("school", school)
-                .putString("group", group)
-                .putString("year", year)
-                .apply();
+            Found f = new Found();
+            Iterator<String> it = st.keys();
+            while (it.hasNext()) walk(parseLoose(st.optString(it.next(), "")), f, 0);
+
+            String school = cookie(cookies, "schoolId");
+            if (school.isEmpty()) school = f.school;
+            String refresh = cookie(cookies, "r_t");
+            String year = f.year;
+            if (year.isEmpty()) {
+                Calendar now = Calendar.getInstance();
+                int y = now.get(Calendar.YEAR);
+                year = String.valueOf(now.get(Calendar.MONTH) >= Calendar.AUGUST ? y : y - 1);
+            }
+
+            p(c).edit()
+                    .putString("login", f.name.isEmpty() ? "аккаунт BilimClass" : f.name)
+                    .putString("token", token)
+                    .putString("refresh", refresh)
+                    .putString("school", school)
+                    .putString("group", f.group)
+                    .putString("year", year)
+                    .putString("storage", mask(storageJson) + "\n\ncookies: " + cookieNames(cookies))
+                    .putLong("synced", 0)
+                    .putString("error", "")
+                    .apply();
+            return null;
+        } catch (Exception e) {
+            return String.valueOf(e.getMessage());
+        }
     }
 
-    private static void relogin(Context c) throws Exception {
-        login(c, p(c).getString("login", ""), p(c).getString("pass", ""));
+    private static final class Found {
+        String token = "", school = "", group = "", year = "", name = "";
+    }
+
+    private static Object parseLoose(String s) {
+        s = s.trim();
+        try {
+            if (s.startsWith("{")) return new JSONObject(s);
+            if (s.startsWith("[")) return new JSONArray(s);
+        } catch (Exception ignored) { }
+        return s;
+    }
+
+    /** Рекурсивно ищет в сохранённом состоянии сайта школу, класс, учебный год, имя. */
+    private static void walk(Object o, Found f, int depth) {
+        if (depth > 12 || o == null) return;
+        if (o instanceof String) {
+            String s = (String) o;
+            if (s.startsWith("{") || s.startsWith("[")) walk(parseLoose(s), f, depth + 1);
+            return;
+        }
+        if (o instanceof JSONArray) {
+            JSONArray a = (JSONArray) o;
+            for (int i = 0; i < a.length(); i++) walk(a.opt(i), f, depth + 1);
+            return;
+        }
+        if (!(o instanceof JSONObject)) return;
+        JSONObject j = (JSONObject) o;
+        if (f.token.isEmpty() && looksLikeToken(j.optString("access_token", ""))) f.token = j.optString("access_token");
+        if (f.token.isEmpty() && looksLikeToken(j.optString("token", ""))) f.token = j.optString("token");
+        if (f.school.isEmpty()) f.school = scalar(j, "school_id", "schoolId");
+        if (f.group.isEmpty()) {
+            JSONObject g = j.optJSONObject("group");
+            if (g != null) f.group = scalar(g, "id", "uuid");
+            if (f.group.isEmpty()) f.group = scalar(j, "group_id", "groupId");
+        }
+        if (f.year.isEmpty() && j.optBoolean("isCurrent", false)) f.year = scalar(j, "eduYear");
+        if (f.year.isEmpty() && j.has("eduYear") && !(j.opt("eduYear") instanceof JSONObject)) {
+            String y = scalar(j, "eduYear");
+            if (y.matches("\\d{4}")) f.year = y;
+        }
+        if (f.name.isEmpty()) {
+            String fn = scalar(j, "firstName", "first_name");
+            String ln = scalar(j, "lastName", "last_name");
+            if (!fn.isEmpty()) f.name = (fn + " " + ln).trim();
+        }
+        Iterator<String> it = j.keys();
+        while (it.hasNext()) walk(j.opt(it.next()), f, depth + 1);
+    }
+
+    private static String scalar(JSONObject j, String... keys) {
+        for (String k : keys) {
+            Object v = j.opt(k);
+            if (v instanceof Number || (v instanceof String && !((String) v).isEmpty() && !"null".equals(v)))
+                return String.valueOf(v);
+        }
+        return "";
+    }
+
+    private static boolean looksLikeToken(String s) {
+        if (s == null) return false;
+        if (s.startsWith("Bearer ")) s = s.substring(7);
+        if (s.contains(" ")) return false;
+        return (s.startsWith("eyJ") && s.split("\\.").length == 3) || s.length() >= 60;
+    }
+
+    private static String unquote(String s) {
+        s = s.trim();
+        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) s = s.substring(1, s.length() - 1);
+        return s;
+    }
+
+    private static String cookie(String cookies, String name) {
+        if (cookies == null) return "";
+        for (String part : cookies.split(";")) {
+            String[] kv = part.trim().split("=", 2);
+            if (kv.length == 2 && kv[0].equals(name)) {
+                try { return java.net.URLDecoder.decode(kv[1], "UTF-8"); } catch (Exception e) { return kv[1]; }
+            }
+        }
+        return "";
+    }
+
+    private static String cookieNames(String cookies) {
+        if (cookies == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (String part : cookies.split(";")) sb.append(part.trim().split("=", 2)[0]).append(" ");
+        return sb.toString().trim();
+    }
+
+    /** Прячет токены, чтобы отладочный текст можно было безопасно переслать. */
+    private static String mask(String s) {
+        return cut(s.replaceAll("eyJ[A-Za-z0-9_\\-]+\\.[A-Za-z0-9_\\-]+\\.[A-Za-z0-9_\\-]*", "***")
+                .replaceAll("[A-Za-z0-9_\\-]{60,}", "***"), 6000);
+    }
+
+    public static String storageDump(Context c) { return p(c).getString("storage", ""); }
+
+    /** Продлить сессию по refresh-токену. */
+    private static void refresh(Context c) throws Exception {
+        String rt = p(c).getString("refresh", "");
+        if (rt.isEmpty()) throw new Exception("Сессия истекла — войди в BilimClass заново");
+        JSONObject body = new JSONObject();
+        body.put("refreshToken", rt);
+        Resp r = http("POST", API + "/api/v2/os/refresh_token", body.toString(), p(c).getString("token", ""), null);
+        if (r.code >= 300) throw new Exception("Сессия истекла — войди в BilimClass заново (" + r.code + ")");
+        JSONObject o = new JSONObject(r.body);
+        if (!o.has("access_token") && o.optJSONObject("data") != null) o = o.getJSONObject("data");
+        String t = o.optString("access_token", "");
+        if (t.isEmpty()) throw new Exception("Сессия истекла — войди в BilimClass заново");
+        p(c).edit().putString("token", t).putString("refresh", o.optString("refresh_token", rt)).apply();
     }
 
     // ---------- загрузка ----------
@@ -130,7 +253,6 @@ public final class Bilim {
     public static synchronized void sync(Context c) throws Exception {
         if (!isConnected(c)) return;
         try {
-            if (p(c).getString("token", "").isEmpty()) relogin(c);
             Calendar monday = Calendar.getInstance();
             int dow = Data.dayOf(monday);
             monday.add(Calendar.DAY_OF_MONTH, 1 - dow);
@@ -179,11 +301,11 @@ public final class Bilim {
             if (!group.isEmpty()) url += "&groupId=" + enc(group);
 
             Resp r = http("GET", url, null, sp.getString("token", ""), school);
-            if ((r.code == 401 || r.code == 403) && attempt == 0) { relogin(c); continue; }
-            if (r.code >= 300) throw new Exception("Дневник: ошибка " + r.code + ": " + cut(r.body, 200));
+            if (r.code == 401 && attempt == 0) { refresh(c); continue; }
+            if (r.code >= 300) throw new Exception("Дневник: ошибка " + r.code + ": " + cut(r.body, 600));
             return r.body;
         }
-        throw new Exception("Не удалось войти заново");
+        throw new Exception("Сессия истекла — войди в BilimClass заново");
     }
 
     // ---------- разбор ----------

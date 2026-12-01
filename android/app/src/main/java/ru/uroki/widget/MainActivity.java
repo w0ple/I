@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.Intent;
 import android.text.format.DateFormat;
 import android.appwidget.AppWidgetManager;
 import android.content.ComponentName;
@@ -144,38 +145,11 @@ public class MainActivity extends Activity {
     private void buildBilim() {
         bilimBox.removeAllViews();
         if (!Bilim.isConnected(this)) {
-            hint(bilimBox, "Войди своим логином и паролем от BilimClass — расписание и ДЗ "
-                    + "будут подтягиваться сами. Данные хранятся только на этом телефоне.");
-            EditText login = new EditText(this);
-            login.setHint("Логин BilimClass");
-            login.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
-            bilimBox.addView(login);
-            EditText pass = new EditText(this);
-            pass.setHint("Пароль");
-            pass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-            bilimBox.addView(pass);
-            Button go = button(bilimBox, "Войти");
-            go.setOnClickListener(v -> {
-                String l = login.getText().toString(), pw = pass.getText().toString();
-                if (l.trim().isEmpty() || pw.isEmpty()) { toast("Введи логин и пароль"); return; }
-                go.setEnabled(false);
-                go.setText("Вхожу…");
-                new Thread(() -> {
-                    String err = null;
-                    try {
-                        Bilim.login(this, l, pw);
-                        try { Bilim.sync(this); } catch (Exception e) { err = "Вошёл, но не загрузил дневник: " + e.getMessage(); }
-                    } catch (Exception e) {
-                        err = e.getMessage();
-                        Bilim.logout(this);
-                    }
-                    final String fe = err;
-                    runOnUiThread(() -> {
-                        if (fe != null) toast(fe); else toast("BilimClass подключён");
-                        afterSync();
-                    });
-                }).start();
-            });
+            hint(bilimBox, "Нажми кнопку и войди в BilimClass как обычно (логин и пароль вводишь "
+                    + "на их странице, приложение пароль не видит). После входа окно закроется само, "
+                    + "а расписание и ДЗ будут подтягиваться автоматически.");
+            Button go = button(bilimBox, "Войти через BilimClass");
+            go.setOnClickListener(v -> startActivityForResult(new Intent(this, LoginActivity.class), 1));
             return;
         }
 
@@ -195,13 +169,26 @@ public class MainActivity extends Activity {
         out.setOnClickListener(v -> { Bilim.logout(this); afterSync(); });
     }
 
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == 1 && resultCode == RESULT_OK) {
+            buildBilim();
+            syncNow(true);
+        }
+    }
+
     private void syncNow(boolean loud) {
         new Thread(() -> {
             String err = null;
             try { Bilim.sync(this); } catch (Exception e) { err = e.getMessage(); }
             final String fe = err;
             runOnUiThread(() -> {
-                if (loud) toast(fe == null ? "Обновлено" : "Ошибка: " + fe);
+                if (loud) {
+                    if (fe == null) toast("Обновлено");
+                    else new AlertDialog.Builder(this).setTitle("Ошибка BilimClass").setMessage(fe)
+                            .setPositiveButton("OK", null).show();
+                }
                 afterSync();
             });
         }).start();
@@ -214,7 +201,7 @@ public class MainActivity extends Activity {
     }
 
     private void showRaw() {
-        String raw = Bilim.lastRaw(this);
+        String raw = Bilim.lastRaw(this) + "\n\n--- данные сайта (токены скрыты) ---\n" + Bilim.storageDump(this);
         if (raw.isEmpty()) raw = "(пусто — сначала нажми «Обновить сейчас»)";
         final String text = raw;
         TextView tv = new TextView(this);

@@ -10,8 +10,18 @@ android {
         applicationId 'ru.uroki.widget'
         minSdk 26
         targetSdk 34
-        versionCode 2
-        versionName '1.1'
+        versionCode 3
+        versionName '1.2'
+    }
+
+    signingConfigs {
+        debug {
+            // постоянный ключ, чтобы новые версии ставились поверх старых
+            storeFile file('uroki.keystore')
+            storePassword 'uroki123'
+            keyAlias 'uroki'
+            keyPassword 'uroki123'
+        }
     }
 
     compileOptions {
